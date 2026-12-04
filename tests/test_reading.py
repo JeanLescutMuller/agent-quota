@@ -131,18 +131,37 @@ class TestSeveralAccounts(unittest.TestCase):
         os.environ["CLAUDE_ACCOUNT"] = "zz"
         self.assertTrue(read_meters(NOW).stale)
 
-    def test_no_account_set_or_a_bad_name_reads_the_account_with_the_most_room(self):
-        # outside the wrapper: no files at all -> a (one account, as before 2026-11-19)
+    def test_no_accounts_json_one_account(self):
+        # a tracker without accounts.json (one account, as before 2026-11-19): $CLAUDE_ACCOUNT, else a; a bad name: a
         os.environ.pop("CLAUDE_ACCOUNT", None)
         self.assertEqual(read_meters(NOW).week.pct, 61)
-        # a: week 40% used, b: week 12% used -> b has more room (88% vs 60%)
+        os.environ["CLAUDE_ACCOUNT"] = "../x"
+        self.assertEqual(read_meters(NOW).week.pct, 61)
+
+    def test_the_config_folder_names_the_account_never_a_guess(self):
+        # 2026-12-04: Claude Code takes its login from its config folder; accounts.json maps the folder to the account
+        import json
+        (self.tr.dir / "accounts.json").write_text(json.dumps({"ts": 1, "accounts": {
+            "/h/.claude/account-a": {"name": "a", "org_uuid": self.UA}, "/h/.claude/account-b": {"name": "b", "org_uuid": self.UB}}}))
         self.tr.quota_latest(NOW - 30, 10, W_RESET, 40, K_RESET, name="a")
         self.tr.quota_latest(NOW - 20, 10, W_RESET, 12, K_RESET, name="b")
-        self.assertEqual(read_meters(NOW).week.pct, 12)
-        os.environ["CLAUDE_ACCOUNT"] = "../x"
-        self.assertEqual(read_meters(NOW).week.pct, 12)
-        os.environ["CLAUDE_ACCOUNT"] = "a"
-        self.assertEqual(read_meters(NOW).week.pct, 40)
+        old = os.environ.get("CLAUDE_CONFIG_DIR")
+        try:
+            os.environ["CLAUDE_ACCOUNT"] = "a"                       # the folder wins: it is what Claude logs in with
+            os.environ["CLAUDE_CONFIG_DIR"] = "/h/.claude/account-b/"
+            self.assertEqual(read_meters(NOW).week.pct, 12)
+            os.environ["CLAUDE_CONFIG_DIR"] = "/h/.claude/account-a"
+            self.assertEqual(read_meters(NOW).week.pct, 40)
+            # a folder the tracker does not know (the default one, no login): no reading, so nobody acts (R41)
+            os.environ.pop("CLAUDE_ACCOUNT", None)
+            os.environ["CLAUDE_CONFIG_DIR"] = "/h/elsewhere"
+            m = read_meters(NOW)
+            self.assertTrue(m.stale)
+            self.assertIsNone(m.week.pct)
+            self.assertIn("unknown account", m.error)
+            self.assertEqual(meter_history(NOW - 1000), [])
+        finally:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None) if old is None else os.environ.__setitem__("CLAUDE_CONFIG_DIR", old)
 
     def test_a_tracker_from_before_the_change_answers_for_the_main_account_only(self):
         import sqlite3

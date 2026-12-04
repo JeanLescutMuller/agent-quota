@@ -5,9 +5,9 @@ The tracker's rules (agent-tracker/FOR_READERS.md) followed here:
     intermittently) and `mode=rw`, which never creates a missing file; a busy timeout of 10 s;
   - rule 8: a window (or week) whose reset time has passed reads 0 %, its reset unknown (None);
   - a quota % is account-wide: nothing here gives a session a %;
-  - several Claude accounts (2026-11-19, tracker FOR_READERS rule 19): a session reads ITS account's quota, from its
-    $CLAUDE_ACCOUNT (unset, outside my-setup's wrapper: the account with the most room left): quota_latest.<name>.json
-    and the rows of that account.
+  - several Claude accounts (2026-11-19, tracker FOR_READERS rule 19): a session reads ITS account's quota: the
+    tracker's accounts.json entry for its $CLAUDE_CONFIG_DIR (2026-12-04; account_name), quota_latest.<name>.json
+    and the rows of that account; an unknown folder reads nothing.
 Every function takes the time it reasons about (`now`, `since_ts`): never the wall clock, so a test or a
 replay of the past gets the same answer.
 """
@@ -76,41 +76,30 @@ def _connect(path) -> sqlite3.Connection:
     return db
 
 
-def _best_account(now: int | None) -> str:
-    """The account with the most room left among the tracker's quota_latest.<name>.json files: room = 100 - max(5h %, 7d %), rule 8
-    applied at `now` (None: not applied); a tie: the first name; no file: `a` (a machine with one account, as before 2026-11-19)."""
-    l_rooms = []
+def account_name(now: int | None = None) -> str | None:
+    """The session's Claude account, exact, never guessed (the user, 2026-12-04; tracker FOR_READERS rule 19): Claude Code
+    takes its login from its config folder, so the account is the tracker's accounts.json entry for $CLAUDE_CONFIG_DIR
+    (unset: ~/.claude, the default folder). Not in it: None, an account the tracker does not know (no reading, so the
+    protector acts on nothing). A tracker without accounts.json (one account, before 2026-11-19): $CLAUDE_ACCOUNT, else a.
+    `now` is unused, kept for the callers."""
     try:
-        for p in sorted(paths.tracker_dir().glob("quota_latest.*.json")):
-            name = p.name[len("quota_latest."):-len(".json")]
-            if not re.fullmatch(r"[a-z0-9_-]+", name):
-                continue
-            try:
-                d = json.loads(p.read_text())
-            except (OSError, ValueError):
-                continue
-            l_pcts = []
-            for k in ("five_hour", "seven_day"):
-                w = d.get(k) or {}
-                resets = w.get("resets_at")
-                l_pcts.append(0 if now is not None and isinstance(resets, (int, float)) and resets <= now else (w.get("used_percentage") or 0))
-            l_rooms.append((max(l_pcts), name))
-    except (OSError, AttributeError, TypeError):
-        pass
-    return min(l_rooms)[1] if l_rooms else "a"
-
-
-def account_name(now: int | None = None) -> str:
-    """The session's Claude account: $CLAUDE_ACCOUNT (set by my-setup's claude-account); without it (a session started outside
-    the wrapper, or a bad name): the account with the most room left."""
-    name = os.environ.get("CLAUDE_ACCOUNT") or ""
-    return name if re.fullmatch(r"[a-z0-9_-]+", name) else _best_account(now)
+        d_accounts = json.loads((paths.tracker_dir() / "accounts.json").read_text()).get("accounts") or {}
+    except (OSError, ValueError, AttributeError):
+        d_accounts = {}
+    if not d_accounts:
+        name = os.environ.get("CLAUDE_ACCOUNT") or ""
+        return name if re.fullmatch(r"[a-z0-9_-]+", name) else "a"
+    key = os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+    name = (d_accounts.get(key) or {}).get("name") or ""
+    return name if re.fullmatch(r"[a-z0-9_-]+", name) else None
 
 
 def _account_where(db, now: int | None = None) -> tuple[str, tuple] | None:
     """The SQL (starting with ' AND') that limits account_quotas to the session's account, and its parameters;
     None when this database cannot answer for that account (another account, a tracker from before 2026-11-19)."""
     name = account_name(now)
+    if name is None:
+        return None
     if "account" not in {r[1] for r in db.execute("PRAGMA table_info(account_quotas)")}:
         return ("", ()) if name == "a" else None      # before 2026-11-19 there was one account, named a
     if name == "a":   # readings with no account (before 2026-11-19, one account) belong to the account named a
@@ -135,6 +124,8 @@ def read_meters(now: int) -> Meters:
     # 1. quota_latest.<name>.json: what the status line shows
     try:
         name = account_name(now)
+        if name is None:
+            raise KeyError("this session's config folder is not in the tracker's accounts.json: an unknown account")
         d_q = json.loads((paths.tracker_dir() / f"quota_latest.{name}.json").read_text())
         fh, sd = d_q.get("five_hour"), d_q.get("seven_day")
         # a null meter in the file = no window open: 0 %, reset unknown (FOR_READERS rule 16)
